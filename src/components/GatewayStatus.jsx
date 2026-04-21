@@ -108,8 +108,11 @@ const GatewayStatus = ({ initialGateways = [] }) => {
         certResponse: null,
         ceValidateResponse: null,
         
+        // Start test data from API
+        startTestData: null,
+        
         // Retry counters
-        retryCount: { generateCert: 0, ceValidate: 0, sendReport: 0 },
+        retryCount: { generateCert: 0, ceValidate: 0, sendReport: 0, startTest: 0 },
         
         // Failure tracking
         failed: false,
@@ -122,15 +125,13 @@ const GatewayStatus = ({ initialGateways = [] }) => {
   }, [initialGateways]);
 
   // ===========================================
-  // STEP 0: START TEST for all gateways
+  // STEP 0: START TEST for all gateways (PARALLEL)
   // ===========================================
   useEffect(() => {
     const startAllTests = async () => {
       if (gateways.length === 0) return;
       
-      for (let i = 0; i < gateways.length; i++) {
-        const gateway = gateways[i];
-        
+      const testPromises = gateways.map(async (gateway) => {
         updateGateway(gateway.id, { 
           statusCode: undefined,
           message: 'Starting test...',
@@ -138,44 +139,79 @@ const GatewayStatus = ({ initialGateways = [] }) => {
         });
         
         try {
-          console.log(`Calling startTest for Gateway ${i+1} at ${gateway.ip}`);
+          console.log(`Calling startTest for Gateway at ${gateway.ip}`);
           const response = await API.startTest(gateway.ip, gateway.rsn);
-          console.log(`Gateway ${i+1} startTest response:`, response.data);
+          console.log(`startTest response for ${gateway.ip}:`, response.data);
+          
+          const testReport = response.data?.test_report || {};
           
           updateGateway(gateway.id, {
             statusCode: 200,
             message: response.data?.message || 'Test started',
-            isWaitingForResponse: false
+            isWaitingForResponse: false,
+            startTestData: {
+              wifi_details: testReport.wifi_details,
+              wifi_mac_address: testReport.wifi_mac_address,
+              ble_mac_id: testReport.ble_mac_id,
+              ble_details: testReport.ble_details,
+              wifi_check: testReport.wifi_check,
+              ble_check: testReport.ble_check,
+              ethernet_details: testReport.ethernet_details,
+              ethernet_mac_address: testReport.ethernet_mac_address,
+              ethernet_check: testReport.ethernet_check,
+              zigbee_details: testReport.zigbee_details,
+              zigbee_controller_macid: testReport.zigbee_controller_macid,
+              zigbee_check: testReport.zigbee_check,
+              zwave_details: testReport.zwave_details,
+              zwave_check: testReport.zwave_check,
+              zwave_reset: testReport.zwave_reset,
+              zwave_region: testReport.zwave_region,
+              zigbeeReset: testReport.zigbeeReset,
+              watchdog_chip_check_details: testReport.watchdog_chip_check_details,
+              watchdog_chip_check: testReport.watchdog_chip_check,
+              processor_id: testReport.processor_id
+            }
           });
           
         } catch (error) {
-          console.error(`Gateway ${i+1} startTest failed:`, error);
-          updateGateway(gateway.id, {
-            statusCode: error.response?.status || 500,
-            message: error.response?.data?.message || 'Failed to start test',
-            isWaitingForResponse: false,
-            failed: true,
-            failedStep: 'Start Test',
-            exitRequested: true
-          });
-          showGatewayPopup(gateway.id, 'Failed to start test. Gateway exited.', 'error');
+          console.error(`startTest failed for ${gateway.ip}:`, error);
+          const current = gateways.find(g => g.id === gateway.id);
+          const currentRetries = current?.retryCount?.startTest || 0;
+          
+          if (currentRetries < 2) {
+            updateGateway(gateway.id, {
+              statusCode: error.response?.status || 500,
+              message: `Start test failed. Retry ${currentRetries + 1}/3...`,
+              isWaitingForResponse: false,
+              retryCount: { ...current.retryCount, startTest: currentRetries + 1 }
+            });
+            showGatewayPopup(gateway.id, `Start test failed: ${error.response?.data?.message || 'Please check gateway connection'}\n\nClick OK to retry (${currentRetries + 1}/3)`, 'startTestRetry');
+          } else {
+            updateGateway(gateway.id, {
+              statusCode: error.response?.status || 500,
+              message: error.response?.data?.message || 'Failed to start test after 3 attempts',
+              isWaitingForResponse: false,
+              failed: true,
+              failedStep: 'Start Test',
+              exitRequested: true
+            });
+            showGatewayPopup(gateway.id, 'Failed to start test after 3 attempts. Gateway exited.', 'error');
+          }
         }
-      }
+      });
+      
+      await Promise.all(testPromises);
     };
     
     startAllTests();
   }, [gateways.length]);
 
-  // ✅ FIXED: Check completion - REMOVED auto-show summary to prevent interruption
   useEffect(() => {
     const allDone = gateways.every(g => g.finalReportSent || g.exitRequested);
     if (allDone && gateways.length > 0) {
       const successful = gateways.filter(g => g.finalReportSent).length;
       const failed = gateways.filter(g => g.exitRequested).length;
       setBatchStats({ total: gateways.length, successful, failed, completed: true });
-      
-      // 🔴 COMMENTED OUT - This was causing the interruption
-      // setShowSummary(true);
       
       console.log('All gateways completed - summary available but not shown automatically');
     }
@@ -185,7 +221,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     setGateways(prev => prev.map(g => g.id === id ? { ...g, ...updates } : g));
   };
 
-  // Popup helpers
   const showGatewayPopup = (id, message, action, okEnabled = true) => {
     updateGateway(id, {
       showApiResponsePopup: true,
@@ -207,7 +242,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     return gateway.removeEthernetTimer + 's';
   };
 
-  // LED Functions
   const testLed = async (id, colour) => {
     const gateway = gateways.find(g => g.id === id);
     if (!gateway) return;
@@ -283,10 +317,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // ===========================================
-  // Watchdog Functions
-  // ===========================================
-  
   const powerOn = (id) => {
     const gateway = gateways.find(g => g.id === id);
     if (!gateway) return;
@@ -402,10 +432,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // ===========================================
-  // RTC Functions
-  // ===========================================
-  
   const rtcOnline = async (id) => {
     const gateway = gateways.find(g => g.id === id);
     if (!gateway) return;
@@ -562,7 +588,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // Reset Button Check Functions
   const showResetButtonPopup = (id) => {
     updateGateway(id, { showResetPopup: true });
   };
@@ -615,7 +640,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // Certificate Flashing Functions
   const showCertFlashingPopup = (id) => {
     updateGateway(id, {
       showCertFlashingPopup: true,
@@ -734,7 +758,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // Send Report Function - Continues to final steps even if report fails
   const sendServerReport = async (id) => {
     const gateway = gateways.find(g => g.id === id);
     if (!gateway) return;
@@ -771,22 +794,29 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     const allLedsRed = redArray.every(v => v === 1);
     const ledCheckPassed = allLedsGreen && allLedsRed;
 
-    const gatewayData = {
-      ip: gateway.ip,
-      rsn: gateway.rsn,
-      test_report: {
-        cert_response: gateway.certResponse,
-        ce_validate_response: gateway.ceValidateResponse,
+    const testData = gateway.startTestData || {};
+
+    const reportData = {
+      start: Date.now() - (30 * 60 * 1000),
+      end: Date.now(),
+      hub_id: testData.wifi_mac_address || "",
+      user_id: gateway.testerEmail.trim(),
+      pcb_no: gateway.rsn,
+      state: true,
+      mac_id: testData.wifi_mac_address || "",
+      data: {
+        cert_response: gateway.certResponse || null,
+        ce_validate_response: gateway.ceValidateResponse || null,
         led_check: ledCheckPassed ? "true" : "false",
         led_check_details: ledCheckDetails,
-        wifi_check: "true",
-        ble_check: "true",
-        ethernet_check: "true",
-        zwave_check: "true",
-        zwave_reset: "true",
-        zwave_region: 5,
-        watchdog_chip_check_details: gateway.watchdogPassed ? "Watchdog Chip Check Passed" : "Watchdog Chip Check Failed",
-        watchdog_chip_check: gateway.watchdogPassed ? "true" : "false",
+        wifi_check: testData.wifi_check || "",
+        ble_check: testData.ble_check || "",
+        ethernet_check: testData.ethernet_check || "",
+        zwave_check: testData.zwave_check || "",
+        zwave_reset: testData.zwave_reset || "",
+        zwave_region: testData.zwave_region || "",
+        watchdog_chip_check_details: testData.watchdog_chip_check_details || "",
+        watchdog_chip_check: testData.watchdog_chip_check || "",
         hub_reset: gateway.resetButtonPassed ? "true" : "false",
         watch_dog_poweron_check: gateway.powerOnReboot ? "true" : "false",
         watch_dog_reset_check: gateway.resetReboot ? "true" : "false",
@@ -796,26 +826,20 @@ const GatewayStatus = ({ initialGateways = [] }) => {
         rtc_offline_time: gateway.rtcOfflineTimeStr || "",
         reboot_check: gateway.resetButtonPassed ? "true" : "false",
         client: "SCE",
-        password_reset_check: "true"
-      },
-      timestamp: new Date().toISOString(),
-      lastUpdated: new Date().toISOString(),
-      ledcheckreport: { G: greenArray, R: redArray },
-      watchDogReport: { powerOn: gateway.powerOnReboot || false, reset: gateway.resetReboot || false },
-      rtcReport: {
-        rtc_online_time: gateway.rtcOnlineTimeStr || "",
-        rtc_offline_time: gateway.rtcOfflineTimeStr || "",
-        rtc_online_check: gateway.rtcOnlineCompleted || false,
-        rtc_offline_check: gateway.rtcOfflineCompleted || false,
-        rtccheck: gateway.rtcPassed || false
-      },
-      resetButtonReport: { status: gateway.resetButtonPassed || false }
+        password_reset_check: "true",
+        processor_id: testData.processor_id || "",
+        wifi_details: testData.wifi_details || "",
+        ble_details: testData.ble_details || "",
+        ethernet_details: testData.ethernet_details || "",
+        zigbee_details: testData.zigbee_details ? (typeof testData.zigbee_details === 'string' ? JSON.parse(testData.zigbee_details) : testData.zigbee_details) : {},
+        zwave_details: testData.zwave_details ? (typeof testData.zwave_details === 'string' ? JSON.parse(testData.zwave_details) : testData.zwave_details) : {}
+      }
     };
-
+    
     updateGateway(id, { isWaitingForResponse: true });
 
     try {
-      const response = await API.sendReport(gateway.ip, gateway.testerEmail.trim(), gatewayData);
+      const response = await API.sendReport(gateway.ip, gateway.testerEmail.trim(), reportData);
       console.log('Report sent:', response.data);
       
       updateGateway(id, {
@@ -826,7 +850,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
         isWaitingForResponse: false
       });
       
-      // Continue to final steps
       showRemoveEthernetPopup(id);
       updateGateway(id, { retryCount: { ...gateway.retryCount, sendReport: 0 } });
       
@@ -853,13 +876,11 @@ const GatewayStatus = ({ initialGateways = [] }) => {
           failedStep: 'Send Report'
         });
         
-        // ✅ Continue to final steps even if report fails
         showRemoveEthernetPopup(id);
       }
     }
   };
 
-  // Remove Ethernet Popup
   const showRemoveEthernetPopup = (id) => {
     updateGateway(id, {
       showRemoveEthernetPopup: true,
@@ -902,7 +923,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // SIM Functions
   const startSimCountdown = (id) => {
     const gateway = gateways.find(g => g.id === id);
     if (!gateway || gateway.simNextInProgress) return;
@@ -986,7 +1006,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     }
   };
 
-  // Batch Summary - Only shown when user explicitly clicks button
   const resetForNextBatch = () => {
     setShowSummary(false);
     setGateways([]);
@@ -1001,6 +1020,38 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     else if (action === 'certFlashingRetry') showCertFlashingPopup(gateway.id);
     else if (action === 'ceValidateRetry') showCEValidatePopup(gateway.id);
     else if (action === 'sendReportRetry') sendServerReport(gateway.id);
+    else if (action === 'startTestRetry') {
+      const retryStartTest = async () => {
+        const gw = gateways.find(g => g.id === gateway.id);
+        if (!gw) return;
+        
+        updateGateway(gateway.id, { 
+          statusCode: undefined,
+          message: 'Retrying start test...',
+          isWaitingForResponse: true 
+        });
+        
+        try {
+          const response = await API.startTest(gw.ip, gw.rsn);
+          updateGateway(gateway.id, {
+            statusCode: 200,
+            message: response.data?.message || 'Test started',
+            isWaitingForResponse: false
+          });
+        } catch (error) {
+          console.error('Retry failed:', error);
+          updateGateway(gateway.id, {
+            statusCode: error.response?.status || 500,
+            message: error.response?.data?.message || 'Failed to start test',
+            isWaitingForResponse: false,
+            failed: true,
+            failedStep: 'Start Test',
+            exitRequested: true
+          });
+        }
+      };
+      retryStartTest();
+    }
     else if (action === 'exitBatch') setShowSummary(true);
   };
 
@@ -1008,7 +1059,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
     <div className="container mt-4">
       <h2 className="text-center mb-4">Gateway Status</h2>
 
-      {/* Summary popup - only shown when user clicks "Show Summary" or explicitly triggered */}
       {showSummary && (
         <div className="summary-popup">
           <div className="summary-content">
@@ -1027,7 +1077,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
         {gateways.map((gateway) => (
           <div key={gateway.id} className="gateway-card">
             
-            {/* Popups */}
             {gateway.showCertFlashingPopup && (
               <div className="gateway-popup">
                 <div className="popup-content">
@@ -1097,16 +1146,14 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                 </div>
               )}
 
-              {gateway.statusCode === 200 && (
+              {gateway.statusCode === 200 && !gateway.finalReportSent && (
                 <>
                   <p>Status: <span className="text-success">{gateway.message}</span></p>
 
-                  {/* LED Check Section */}
                   {!gateway.ledCheckPassed && gateway.message !== 'LED Check Failed' && !gateway.showSendServerReport && (
                     <div className="led-check-section">
                       <h5 className="text-primary text-center mb-3">LED Check</h5>
 
-                      {/* Red LEDs */}
                       <div className="led-column">
                         <button className="btn btn-sm btn-primary" onClick={() => testLed(gateway.id, 'red')}>
                           Test Red LEDs
@@ -1134,7 +1181,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                         </div>
                       </div>
 
-                      {/* Green LEDs */}
                       <div className="led-column">
                         <button className="btn btn-sm btn-primary" onClick={() => testLed(gateway.id, 'green')}>
                           Test Green LEDs
@@ -1170,7 +1216,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* Watchdog Check Section */}
                   {gateway.ledCheckPassed && !gateway.enableRtcCheck && !gateway.enableResetButtonCheck && !gateway.showSendServerReport && (
                     <div className="watchdog-section">
                       <h5 className="text-primary text-center mb-3">Watchdog check</h5>
@@ -1227,7 +1272,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                         </div>
                       </div>
 
-                      {/* Watchdog Check Button */}
                       {gateway.enableWatchdog && (
                         <div className="mt-3 text-center">
                           <button className="btn btn-warning" onClick={() => performWatchdogCheck(gateway.id)}>
@@ -1238,7 +1282,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* RTC Check Section */}
                   {gateway.enableRtcCheck && !gateway.enableResetButtonCheck && !gateway.showSendServerReport && (
                     <div className="rtc-section">
                       <h5 className="text-primary text-center mb-3">RTC Check</h5>
@@ -1292,7 +1335,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* Reset Button Check Section */}
                   {gateway.enableResetButtonCheck && !gateway.showSendServerReport && (
                     <div className="reset-section">
                       <h5 className="text-primary mb-3">Reset Button Check</h5>
@@ -1336,7 +1378,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* Send Report Section */}
                   {gateway.showSendServerReport && (
                     <div className="report-section">
                       <h5 className="text-success mb-3">Send Server Report</h5>
@@ -1356,7 +1397,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* SIM Check Section */}
                   {gateway.showSimCheckSection && (
                     <div className="sim-section">
                       <h5 className="text-info mb-3">Hologram Sim Check</h5>
@@ -1393,7 +1433,6 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* Report Popup */}
                   {gateway.showReportPopup && (
                     <div className="popup-backdrop">
                       <div className="popup-content">
@@ -1405,34 +1444,15 @@ const GatewayStatus = ({ initialGateways = [] }) => {
                     </div>
                   )}
 
-                  {/* Status Messages */}
-                  {gateway.ledCheckPassed && gateway.watchdogPassed === false && !gateway.flag && (
-                    <div className="text-danger text-center mt-3">
-                      <strong>Status:</strong> {gateway.message}
-                    </div>
-                  )}
-
-                  {gateway.ledCheckPassed && gateway.watchdogPassed === true && gateway.rtcPassed === false && !gateway.flag && (
-                    <div className="text-danger text-center mt-3">
-                      <strong>Status:</strong> {gateway.message}
-                    </div>
-                  )}
-
-                  {gateway.finalReportSent && (
-                    <div className="text-success text-center mt-3">
-                      <h5>Gateway Testing Completed Successfully</h5>
-                      <strong>Status:</strong> {gateway.message}
-                    </div>
-                  )}
                 </>
               )}
-
-              {gateway.ledCheckPassed && gateway.resetButtonPassed === false && (
-                <div className="text-danger text-center mt-3">
-                  <strong>Status:</strong> {gateway.message}
+              {gateway.finalReportSent && (
+                <div className="completion-message">
+                  <h5>✅ Test Complete</h5>
                 </div>
               )}
 
+              
               {gateway.statusCode !== 200 && (
                 <div className="error-section">
                   <p>Status: <span className="text-danger">{gateway.message}</span></p>
@@ -1452,6 +1472,7 @@ const GatewayStatus = ({ initialGateways = [] }) => {
       </div>
     </div>
   );
+
 };
 
 export default GatewayStatus;
